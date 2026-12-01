@@ -861,7 +861,7 @@ function! s:checkout(spec)
   let output = s:system('git rev-parse HEAD', a:spec.dir)
   if !v:shell_error && !s:hash_match(sha, s:lines(output)[0])
     let output = s:system(
-          \ 'git fetch --depth 999999 && git checkout '.s:esc(sha), a:spec.dir)
+          \ 'git fetch --depth 999999 && git checkout '.s:shellesc(sha).' --', a:spec.dir)
   endif
   return output
 endfunction
@@ -1048,31 +1048,42 @@ function! s:update_finish()
       if has_key(spec, 'commit')
         call s:log4(name, 'Checking out '.spec.commit)
         let out = s:checkout(spec)
+        let error = v:shell_error
       elseif has_key(spec, 'tag')
         let tag = spec.tag
+        let remote_tag = 0
         if tag =~ '\*'
-          let tags = s:lines(s:system('git tag --list '.string(tag).' --sort -version:refname 2>&1', spec.dir))
+          let tags = s:lines(s:system('git tag --list '.s:shellesc(tag).' --sort -version:refname 2>&1', spec.dir))
           if !v:shell_error && !empty(tags)
             let tag = tags[0]
+            let remote_tag = 1
             call s:log4(name, printf('Latest tag for %s -> %s', spec.tag, tag))
             call append(3, '')
           endif
         endif
-        call s:log4(name, 'Checking out '.tag)
-        let out = s:system('git checkout -q '.s:esc(tag).' 2>&1', spec.dir)
+        if remote_tag && tag !~# s:safe_ref
+          let out = 'Refusing to check out tag with unsupported characters: '.tag
+          let error = 1
+        else
+          call s:log4(name, 'Checking out '.tag)
+          let out = s:system('git checkout -q '.s:shellesc(tag).' -- 2>&1', spec.dir)
+          let error = v:shell_error
+        endif
       else
-        let branch = s:esc(get(spec, 'branch', 'master'))
+        let branch = get(spec, 'branch', 'master')
         call s:log4(name, 'Merging origin/'.branch)
-        let out = s:system('git checkout -q '.branch.' 2>&1'
-              \. (has_key(s:update.new, name) ? '' : ('&& git merge --ff-only origin/'.branch.' 2>&1')), spec.dir)
+        let out = s:system('git checkout -q '.s:shellesc(branch).' -- 2>&1'
+              \. (has_key(s:update.new, name) ? '' : (' && git merge --ff-only '.s:shellesc('origin/'.branch).' 2>&1')), spec.dir)
+        let error = v:shell_error
       endif
-      if !v:shell_error && filereadable(spec.dir.'/.gitmodules') &&
+      if !error && filereadable(spec.dir.'/.gitmodules') &&
             \ (s:update.force || has_key(s:update.new, name) || s:is_updated(spec.dir))
         call s:log4(name, 'Updating submodules. This may take a while.')
         let out .= s:bang('git submodule update --init --recursive 2>&1', spec.dir)
+        let error = v:shell_error
       endif
-      let msg = s:format_message(v:shell_error ? 'x': '-', name, out)
-      if v:shell_error
+      let msg = s:format_message(error ? 'x': '-', name, out)
+      if error
         call add(s:update.errors, name)
         call s:regress_bar()
         silent execute pos 'd _'
@@ -1925,9 +1936,28 @@ function! s:update_ruby()
 EOF
 endfunction
 
-function! s:shellesc(arg)
-  return '"'.escape(a:arg, '"').'"'
+function! s:shellesc_cmd(arg)
+  let escaped = substitute('"'.a:arg.'"', '[&|<>()@^!"]', '^&', 'g')
+  return substitute(escaped, '%', '^&', 'g')
 endfunction
+
+function! s:shellesc_sh(arg)
+  return "'".substitute(a:arg, "'", "'\\\\''", 'g')."'"
+endfunction
+
+" Quote one argument for the shell s:system and s:spawn run: cmd.exe on
+" Windows, sh elsewhere. Double quotes are not enough for sh because $, ` and
+" \ are still expanded inside them, and ref names may contain those.
+function! s:shellesc(arg)
+  if a:arg =~# '^[A-Za-z0-9_/:.-]\+$'
+    return a:arg
+  endif
+  return s:is_win ? s:shellesc_cmd(a:arg) : s:shellesc_sh(a:arg)
+endfunction
+
+" Ref names chosen by the remote (wildcard tags) must match this before they
+" are passed to git.
+let s:safe_ref = '^[A-Za-z0-9_.+][A-Za-z0-9_.+/-]*$'
 
 function! s:glob_dir(path)
   return map(filter(s:glob(a:path, '**'), 'isdirectory(v:val)'), 's:dirpath(v:val)')
@@ -2013,7 +2043,7 @@ function! s:git_validate(spec, check_branch)
               \ branch, a:spec.branch)
       endif
       if empty(err)
-        let commits = len(s:lines(s:system(printf('git rev-list origin/%s..HEAD', a:spec.branch), a:spec.dir)))
+        let commits = len(s:lines(s:system('git rev-list '.s:shellesc('origin/'.a:spec.branch.'..HEAD').' --', a:spec.dir)))
         if !v:shell_error && commits
           let err = join([printf('Diverged from origin/%s by %d commit(s).', a:spec.branch, commits),
                         \ 'Reinstall after PlugClean.'], "\n")
@@ -2137,7 +2167,7 @@ function! s:upgrade()
   let new = tmp . '/plug.vim'
 
   try
-    let out = s:system(printf('git clone --depth 1 %s %s', s:plug_src, tmp))
+    let out = s:system(printf('git clone --depth 1 %s %s', s:plug_src, s:shellesc(tmp)))
     if v:shell_error
       return s:err('Error upgrading vim-plug: '. out)
     endif
@@ -2277,7 +2307,7 @@ function! s:preview_commit()
     wincmd P
   endif
   setlocal previewwindow filetype=git buftype=nofile nobuflisted modifiable
-  execute 'silent %!cd' s:shellesc(g:plugs[name].dir) '&& git show --no-color --pretty=medium' sha
+  execute 'silent %!' escape(s:with_cd('git show --no-color --pretty=medium '.sha, g:plugs[name].dir), '%#!')
   setlocal nomodifiable
   nnoremap <silent> <buffer> q :q<cr>
   wincmd p
@@ -2359,7 +2389,7 @@ function! s:revert()
     return
   endif
 
-  call s:system('git reset --hard HEAD@{1} && git checkout '.s:esc(g:plugs[name].branch), g:plugs[name].dir)
+  call s:system('git reset --hard HEAD@{1} && git checkout '.s:shellesc(g:plugs[name].branch).' --', g:plugs[name].dir)
   setlocal modifiable
   normal! "_dap
   setlocal nomodifiable
